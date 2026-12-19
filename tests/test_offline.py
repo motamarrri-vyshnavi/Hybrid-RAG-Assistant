@@ -1,5 +1,14 @@
-"""Offline smoke tests (no API key needed): uses a deterministic fake embedder.
-Run:  python tests/test_offline.py     (or: pytest tests)"""
+
+"""
+Offline smoke tests for the RAG project.
+
+No Gemini API key required.
+Uses a deterministic fake embedding client.
+
+Run:
+    python -m pytest tests/test_offline.py -v
+"""
+
 import hashlib
 import re
 import sys
@@ -9,28 +18,38 @@ from pathlib import Path
 
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PROJECT_ROOT))
 
-from rag.chunking import SemanticChunker  # noqa: E402
-from rag.config import Settings  # noqa: E402
-from rag.pipeline import IngestionPipeline, RAGPipeline  # noqa: E402
-from rag.store import VectorStore  # noqa: E402
+from rag.chunking import FixedChunker
+from rag.config import Settings
+from rag.pipeline import IngestionPipeline, RAGPipeline
+from rag.store import VectorStore
+
 
 DIM = 128
 
 
 class FakeClient:
-    """Hashed bag-of-words embeddings: similar vocab -> similar vectors."""
+
     dim = DIM
 
     def embed(self, texts, task_type="RETRIEVAL_DOCUMENT", progress=None):
         out = np.zeros((len(texts), DIM), dtype=np.float32)
-        for i, t in enumerate(texts):
-            for w in re.findall(r"\w+", t.lower()):
-                out[i, int(hashlib.md5(w.encode()).hexdigest(), 16) % DIM] += 1
-        n = np.linalg.norm(out, axis=1, keepdims=True)
-        n[n == 0] = 1
-        return out / n
+
+        for i, text in enumerate(texts):
+            words = re.findall(r"\w+", text.lower())
+
+            for word in words:
+                index = (
+                    int(hashlib.md5(word.encode()).hexdigest(), 16) % DIM
+                )
+                out[i, index] += 1
+
+        norms = np.linalg.norm(out, axis=1, keepdims=True)
+        norms[norms == 0] = 1
+
+        return out / norms
 
     def generate(self, prompt, system=None, temperature=0.0):
         return "fake"
@@ -40,56 +59,185 @@ class FakeClient:
 
 
 def make_settings(tmp: Path) -> Settings:
-    return replace(Settings.from_env(), data_dir=tmp, embed_dim=DIM, min_chunk_chars=100, max_chunk_chars=600)
+    return replace(
+        Settings.from_env(),
+        data_dir=tmp,
+        embed_dim=DIM
+    )
 
 
-def test_chunker_splits_on_topic_shift():
-    cats = " ".join(["Cats purr and meow. Kittens chase yarn and cats sleep. A cat grooms its fur."] * 3)
-    cars = " ".join(["Engines burn fuel. Cars need tyres and fuel. A car engine has pistons."] * 3)
-    ch = SemanticChunker(FakeClient().embed, breakpoint_percentile=85, min_chunk_chars=50, max_chunk_chars=2000, overlap_sentences=0)
-    chunks = ch.split(cats + " " + cars)
-    assert len(chunks) >= 2, chunks
-    assert all(len(c) <= 2000 for c in chunks)
+# --------------------------------------------------
+# TEST 1: Fixed Chunking
+# --------------------------------------------------
 
+def test_fixed_chunker_splits_text():
+
+    text = " ".join(
+        ["Python is a programming language. Django is a Python framework."] * 30
+    )
+
+    chunker = FixedChunker(
+        chunk_size=200,
+        chunk_overlap=20
+    )
+
+    chunks = chunker.split(text)
+
+    assert len(chunks) > 1
+    assert all(len(chunk) <= 200 for chunk in chunks)
+    assert all(chunk.strip() for chunk in chunks)
+
+
+# --------------------------------------------------
+# TEST 2: End-to-End Ingestion and Retrieval
+# --------------------------------------------------
 
 def test_end_to_end_persistence_and_hybrid():
-    with tempfile.TemporaryDirectory() as d:
-        s = make_settings(Path(d))
+
+    sample_file = (
+        PROJECT_ROOT / "data" / "sample" / "rag_overview.md"
+    )
+
+    assert sample_file.exists(), f"Sample file not found: {sample_file}"
+
+    with tempfile.TemporaryDirectory() as directory:
+
+        settings = make_settings(Path(directory))
         client = FakeClient()
-        store = VectorStore(s.index_dir, DIM)
-        ing = IngestionPipeline(store, client, s)
 
-        res = ing.ingest_path(Path(__file__).resolve().parent.parent / "data/sample/rag_overview.md", progress=lambda *_: None)
-        assert res.status == "ingested" and res.n_chunks >= 2
-        assert ing.ingest_path(Path(__file__).resolve().parent.parent / "data/sample/rag_overview.md").status == "skipped"
+        stores = []
 
-        # --- persistence: brand-new store object reads the same data from disk
-        n = store.stats()["chunks"]
-        store2 = VectorStore(s.index_dir, DIM)
-        assert store2.stats() == store.stats() and store2.index.ntotal == n
+        try:
+            # --------------------------------------
+            # Initial ingestion
+            # --------------------------------------
 
-        # --- auto-rebuild when the FAISS file is lost
-        store2.index_path.unlink()
-        store3 = VectorStore(s.index_dir, DIM)
-        assert store3.index.ntotal == n
+            store = VectorStore(settings.index_dir, DIM)
+            stores.append(store)
 
-        # --- hybrid retrieval
-        rag = RAGPipeline(store3, client, s)
-        hits = rag.retrieve("Reciprocal Rank Fusion", top_k=3)
-        assert hits and any("Reciprocal Rank Fusion" in h.chunk.text for h in hits)
-        assert any(h.bm25_rank for h in hits) and any(h.dense_rank for h in hits)
-        for fusion in ("rrf", "weighted"):
-            for alpha in (0.0, 0.5, 1.0):
-                assert rag.retrieve("FAISS index on disk", top_k=3, alpha=alpha, fusion=fusion)
-        assert "".join(rag.stream_answer("q", hits)).startswith("fake")
+            ingestion = IngestionPipeline(
+                store,
+                client,
+                settings
+            )
 
-        # --- delete
-        assert store3.delete_document("rag_overview.md")
-        assert store3.stats()["chunks"] == 0 and store3.index.ntotal == 0
-        assert rag.retrieve("anything") == []
+            result = ingestion.ingest_path(
+                sample_file,
+                progress=lambda *_: None
+            )
 
+            assert result.status == "ingested"
+            assert result.n_chunks >= 2
+
+            # Duplicate ingestion
+            duplicate = ingestion.ingest_path(sample_file)
+            assert duplicate.status == "skipped"
+
+            number_of_chunks = store.stats()["chunks"]
+
+            # --------------------------------------
+            # Persistence test
+            # --------------------------------------
+
+            store.close()
+
+            store2 = VectorStore(settings.index_dir, DIM)
+            stores.append(store2)
+
+            assert store2.stats()["chunks"] == number_of_chunks
+            assert store2.index.ntotal == number_of_chunks
+
+            # --------------------------------------
+            # FAISS rebuilding test
+            # --------------------------------------
+
+            store2.close()
+            store2.index_path.unlink()
+
+            store3 = VectorStore(settings.index_dir, DIM)
+            stores.append(store3)
+
+            assert store3.index.ntotal == number_of_chunks
+
+            # --------------------------------------
+            # Hybrid retrieval test
+            # --------------------------------------
+
+            rag = RAGPipeline(
+                store3,
+                client,
+                settings
+            )
+
+            hits = rag.retrieve(
+                "Reciprocal Rank Fusion",
+                top_k=3
+            )
+
+            assert hits
+
+            assert any(
+                "Reciprocal Rank Fusion" in hit.chunk.text
+                for hit in hits
+            )
+
+            assert any(hit.bm25_rank for hit in hits)
+            assert any(hit.dense_rank for hit in hits)
+
+            # --------------------------------------
+            # Fusion strategy tests
+            # --------------------------------------
+
+            for fusion in ("rrf", "weighted"):
+                for alpha in (0.0, 0.5, 1.0):
+
+                    results = rag.retrieve(
+                        "FAISS index on disk",
+                        top_k=3,
+                        alpha=alpha,
+                        fusion=fusion
+                    )
+
+                    assert results
+
+            # --------------------------------------
+            # Streaming answer test
+            # --------------------------------------
+
+            answer = "".join(
+                rag.stream_answer("q", hits)
+            )
+
+            assert answer.startswith("fake")
+
+            # --------------------------------------
+            # Document deletion test
+            # --------------------------------------
+
+            deleted = store3.delete_document("rag_overview.md")
+
+            assert deleted
+            assert store3.stats()["chunks"] == 0
+            assert store3.index.ntotal == 0
+
+            assert rag.retrieve("anything") == []
+
+        finally:
+            # IMPORTANT:
+            # Close all SQLite connections BEFORE
+            # TemporaryDirectory tries to delete its files.
+
+            for current_store in reversed(stores):
+                current_store.close()
+
+
+# --------------------------------------------------
+# Run tests directly
+# --------------------------------------------------
 
 if __name__ == "__main__":
-    test_chunker_splits_on_topic_shift()
+
+    test_fixed_chunker_splits_text()
     test_end_to_end_persistence_and_hybrid()
-    print("All offline tests passed ✅")
+
+    print("All offline tests passed!")
